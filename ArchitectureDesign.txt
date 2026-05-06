@@ -1,0 +1,479 @@
+一、整体架构
+
+┌─────────────────────────────────────────────────────────────────┐
+│                         Client (Web)                             │
+└──────────────────────────┬──────────────────────────────────────┘
+                           │ SSE 流式输出
+┌──────────────────────────▼──────────────────────────────────────┐
+│                       FastAPI Application                        │
+│                                                                  │
+│  ┌────────────────────────────────────────────────────────────┐  │
+│  │                  LangGraph Agent                           │  │
+│  │                                                            │  │
+│  │  ┌──────────┐  ┌──────────┐  ┌────────┐  ┌────────────┐   │  │
+│  │  │ 意图解析  │→│ 任务拆解  │→│RAG路由  │→│  API执行    │   │  │
+│  │  │+槽位提取  │  │(复杂意图) │  │+参数填充│  │+结果标准化  │   │  │
+│  │  └──────────┘  └──────────┘  └────────┘  └────────────┘   │  │
+│  │       │                                            │       │  │
+│  │       ▼                                            ▼       │  │
+│  │  ┌──────────┐                              ┌────────────┐  │  │
+│  │  │ 多轮追问  │                              │  结果汇总   │  │  │
+│  │  │ (信息不足时)│                              │(复杂意图)   │  │  │
+│  │  └──────────┘                              └────────────┘  │  │
+│  └────────────────────────────────────────────────────────────┘  │
+│                                                                  │
+│  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌────────────────┐  │
+│  │  Milvus  │  │  MySQL   │  │  Redis   │  │ LLM / Embedding│  │
+│  │(API向量库)│  │(会话/元数据)│ │(缓存/槽位)│  │(OpenAI兼容接口) │  │
+│  └──────────┘  └──────────┘  └──────────┘  └────────────────┘  │
+│                                                                  │
+│  ┌────────────────────────────────────────────────────────────┐  │
+│  │                  业务API层 (Python)                         │  │
+│  │  ┌────────────┐ ┌────────────┐ ┌────────────┐             │  │
+│  │  │ sales.py   │ │inventory.py│ │customer.py │  ...        │  │
+│  │  └──────┬─────┘ └──────┬─────┘ └──────┬─────┘             │  │
+│  │         └──────────────┼──────────────┘                    │  │
+│  │                        ▼                                   │  │
+│  │               ┌─────────────────┐                          │  │
+│  │               │  SQL Server 2012 │  (只读)                  │  │
+│  │               └─────────────────┘                          │  │
+│  └────────────────────────────────────────────────────────────┘  │
+└──────────────────────────────────────────────────────────────────┘
+
+模块职责
+
+text
+text
+模块                职责                                  技术
+─────────────────────────────────────────────────────────────────
+LangGraph Agent    工作流编排、节点调度、状态传递            LangGraph
+意图解析节点        理解用户想干什么，提取参数槽位            LLM
+任务拆解节点        将复杂需求拆成多个子任务                  LLM
+RAG路由节点         根据意图/子任务匹配最合适的API             Milvus + Embedding
+API执行节点         调用业务API，拿到原始数据                 httpx
+结果汇总节点        将多个子任务结果合并成完整回答             LLM
+追问节点            信息不足时生成追问，暂停流程               模板
+会话管理器          持久化历史消息，管理槽位和上下文           MySQL + Redis
+业务API             封装SQL，返回标准化JSON                   FastAPI
+
+
+二、Agent 工作流
+
+text
+text
+                         ┌──────────┐
+                         │ 用户提问  │
+                         └────┬─────┘
+                              ▼
+                     ┌─────────────────┐
+                     │   intent_parse  │  意图解析 + 槽位提取
+                     └────────┬────────┘
+                              │
+               ┌──────────────┼──────────────┐
+               ▼              ▼              ▼
+       ┌───────────┐  ┌────────────┐  ┌──────────┐
+       │  clarify   │  │ decompose  │  │  route   │
+       │  (追问确认) │  │ (任务拆解)  │  │ (RAG路由) │
+       └─────┬─────┘  └─────┬──────┘  └────┬─────┘
+             │               │              │
+             ▼               ▼              ▼
+            END       ┌────────────┐  ┌──────────┐
+                     │  execute   │  │ execute  │
+                     │ (逐任务执行) │  │ (单API)  │
+                     └─────┬──────┘  └────┬─────┘
+                           │              │
+                           ▼              ▼
+                     ┌────────────┐  ┌──────────┐
+                     │ synthesize │  │  answer  │
+                     │ (多结果汇总) │  │ (生成回答)│
+                     └────────────┘  └──────────┘
+                           │              │
+                           ▼              ▼
+                          END            END
+
+节点路由逻辑
+
+text
+text
+intent_parse 之后:
+  ├─ needs_clarification = true  → clarify → END (等用户回复)
+  ├─ intent = "complex"          → decompose → route → execute → synthesize → END
+  └─ intent = "simple"           → route → execute → answer → END
+
+
+三、需要特别关注的点
+
+3.1 多轮对话——槽位继承机制
+
+text
+text
+这是最容易出问题的地方，需要重点设计:
+
+核心原则:
+  每轮对话结束，将提取到的槽位写入Redis
+  下一轮对话开始，先从Redis读取已有槽位，作为上下文传给LLM
+  LLM在此基础上补全新提取的槽位，合并后写回Redis
+
+槽位继承策略:
+┌─────────────┬──────────────┬─────────────────────────────┐
+│ 槽位类型     │ 是否继承      │ 何时覆盖/清除                 │
+├─────────────┼──────────────┼─────────────────────────────┤
+│ time_range  │ 整个会话继承   │ 用户明确提到新时间时覆盖       │
+│ product     │ 仅下一轮继承   │ 提到新产品时覆盖，2轮后清除    │
+│ customer    │ 仅下一轮继承   │ 提到新客户时覆盖，2轮后清除    │
+│ region      │ 仅下一轮继承   │ 提到新地区时覆盖，2轮后清除    │
+│ metric      │ 不继承         │ 每轮重新解析                  │
+│ top_n/sort  │ 整个会话继承   │ 用户明确调整时覆盖             │
+└─────────────┴──────────────┴─────────────────────────────┘
+
+追问机制:
+  - LLM判断"必须的槽位"缺失时才追问
+  - 一次最多追问1-2个信息
+  - 最多追问2轮，超过2轮直接降级
+  - 有合理默认值时不追问(如时间默认当月)
+
+上下文窗口:
+  - 历史消息只取最近10条(5轮对话)
+  - 槽位单独存储，不依赖历史消息回溯
+
+3.2 复杂意图拆解——边界控制
+
+text
+text
+拆解不是万能的，需要明确边界:
+
+允许拆解的场景(2-3个子任务):
+  ✓ "各产品销售额和库存一起看" → 查销售 + 查库存
+  ✓ "本月销售对比上月" → 查本月 + 查上月
+  ✓ "客户A的订单和欠款" → 查订单 + 查欠款
+
+不允许拆解，直接交给单个API或降级:
+  ✗ 涉及4个以上子任务 → 降级，提示用户简化问题
+  ✗ 子任务之间有强数据依赖(后一个必须用前一个的结果) → 降级
+  ✗ 拆解后发现没有匹配的API → 降级
+
+拆解后的执行策略:
+  - 无依赖的子任务: 并行执行
+  - 有依赖的子任务: 串行执行，前一个的结果作为后一个的输入
+  - 任何一个子任务失败: 已成功的部分仍然返回，失败的部分标注原因
+
+3.3 RAG 路由——准确率保障
+
+text
+text
+这是整个系统的核心命门，路由错了后面全错:
+
+检索流程:
+  用户query + 槽位拼接 → Embedding → Milvus Top-10 → Reranker Top-3 → 阈值判定
+
+阈值设计:
+  ┌────────────────┬────────────────────────────────┐
+  │ score ≥ 0.85   │ 高置信: 直接路由到该API          │
+  │ 0.65 ≤ score   │ 中置信: 路由到该API，但在返回时   │
+  │     < 0.85     │         标注"可能不完全匹配"      │
+  │ score < 0.65   │ 低置信: 降级                     │
+  └────────────────┴────────────────────────────────┘
+
+API文档向量化文本格式(决定检索质量):
+  必须包含:
+    - API名称
+    - 功能描述(用自然语言)
+    - 至少5个用户可能的提问方式
+    - 标签/关键词
+  越像用户真实提问，检索越准
+
+新增API时:
+  - 必须同步更新向量库
+  - 用真实用户问题测试检索是否命中
+  - 建议维护一个"测试问题集"做回归验证
+
+3.4 API 返回格式——模型理解的关键
+
+text
+text
+大模型能不能正确解读数据，完全取决于API返回的结构化程度:
+
+必须包含的四个部分:
+
+1. data.records     — 原始数据行
+2. data.fields      — 每个字段的中文名、类型、单位(让模型知道"je"是"金额，单位元")
+3. data.summary     — 聚合摘要(总数、总额、最大最小值、关键发现列表)
+4. visualization    — 图表类型 + 图表配置 + 一句话叙述
+
+为什么需要 summary:
+  没有summary → 模型需要自己从几百条records里算 → 慢且容易算错
+  有了summary → 模型直接引用"总额1523.8万" → 快且准确
+
+为什么需要 visualization.narrative:
+  没有narrative → 模型需要自己组织语言描述数据 → 每次说法不一样
+  有了narrative → API层已经生成"本月销售额环比增长12%" → 模型直接用
+
+为什么需要 llm_hint:
+  没有hint → 模型可能把"毛利率0.352"当成"352元"
+  有了hint → "毛利率字段为小数形式，0.352表示35.2%" → 不会误解
+
+3.5 降级策略
+
+text
+text
+任何环节失败都不应该让用户看到"系统错误":
+
+  RAG未匹配到API     → "抱歉，暂时无法理解这个问题，请换个方式描述"
+  API执行超时/报错    → "数据查询超时，请稍后重试" + 记录Bad Case
+  拆解后部分失败      → 返回成功部分 + 标注失败部分原因
+  LLM调用失败        → 重试1次，仍失败则返回兜底话术
+  槽位追问2轮仍不完整 → 放弃追问，用默认值或降级
+
+所有降级场景统一记录到 bad_case 表，供后续分析优化
+
+3.6 性能关注点
+
+text
+text
+Milvus:
+  - Collection创建时必须建索引(IVF_FLAT, nlist=128)
+  - 每次search前确保已load()
+  - API数量<500时性能不是瓶颈
+
+Redis:
+  - 槽位和近期历史缓存，TTL统一1小时
+  - 会话结束或长时间不活跃自动清理
+
+LLM调用:
+  - 意图解析: 1次调用
+  - 任务拆解: 1次调用(仅复杂意图)
+  - 结果汇总: 1次调用(仅复杂意图)
+  - 简单意图全程只需2次LLM调用(意图解析+答案生成)
+  - 复杂意图最多4次调用
+
+API执行:
+  - 无依赖的子任务用 asyncio.gather 并行执行
+  - 单个API超时设30秒
+  - 开启查询缓存(相同参数5分钟内直接返回)
+
+
+四、数据库设计
+
+4.1 MySQL 表结构
+
+sql
+sql
+-- ================================================
+-- 会话表
+-- ================================================
+CREATE TABLE `conversations` (
+    `id`          VARCHAR(36)   NOT NULL,
+    `user_id`     VARCHAR(64)   NOT NULL,
+    `title`       VARCHAR(255)  DEFAULT NULL COMMENT '自动生成的会话标题',
+    `status`      ENUM('active','archived') DEFAULT 'active',
+    `created_at`  DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at`  DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    INDEX `idx_user_status` (`user_id`, `status`),
+    INDEX `idx_updated` (`updated_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='会话表';
+
+
+-- ================================================
+-- 消息表
+-- ================================================
+CREATE TABLE `messages` (
+    `id`               VARCHAR(36)   NOT NULL,
+    `conversation_id`  VARCHAR(36)   NOT NULL,
+    `role`             ENUM('user','assistant','system','tool') NOT NULL,
+    `content`          TEXT                                COMMENT '自然语言文本',
+    `structured_data`  JSON         DEFAULT NULL           COMMENT '图表配置/表格数据',
+    `metadata`         JSON         DEFAULT NULL           COMMENT '路由层级/API名/耗时/意图类型等',
+    `created_at`       DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    INDEX `idx_conv_time` (`conversation_id`, `created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='消息表';
+
+
+-- ================================================
+-- API注册表 (管理端维护, 同时同步到Milvus)
+-- ================================================
+CREATE TABLE `api_registry` (
+    `id`                VARCHAR(64)   NOT NULL COMMENT 'API唯一标识, 如 sales_by_product',
+    `name`              VARCHAR(128)  NOT NULL COMMENT 'API中文名称',
+    `description`       TEXT          NOT NULL COMMENT '功能描述(自然语言)',
+    `category`          VARCHAR(64)   DEFAULT NULL COMMENT '分类: sales/inventory/customer/finance',
+    `endpoint`          VARCHAR(255)  NOT NULL COMMENT '内部调用地址, 如 /internal/sales/by-product',
+    `input_schema`      JSON          NOT NULL COMMENT '入参定义(含slot_mapping)',
+    `output_schema`     JSON          NOT NULL COMMENT '出参字段定义(含中文名/类型/单位)',
+    `example_questions` JSON          NOT NULL COMMENT '示例问题列表, 用于RAG向量化',
+    `tags`              JSON          DEFAULT NULL COMMENT '标签列表',
+    `status`            ENUM('active','disabled') DEFAULT 'active',
+    `version`           INT           NOT NULL DEFAULT 1,
+    `created_at`        DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at`        DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    INDEX `idx_category` (`category`, `status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='API注册表';
+
+
+-- ================================================
+-- Bad Case记录表 (降级/失败/用户差评)
+-- ================================================
+CREATE TABLE `bad_cases` (
+    `id`               VARCHAR(36)   NOT NULL,
+    `conversation_id`  VARCHAR(36)   DEFAULT NULL,
+    `user_query`       TEXT          NOT NULL COMMENT '用户原始问题',
+    `route_layer`      VARCHAR(10)   DEFAULT NULL COMMENT '最终走到哪一层: L1/L2/L3/L4',
+    `matched_api`      VARCHAR(64)   DEFAULT NULL COMMENT '匹配到的API(可能为空)',
+    `rag_score`        DECIMAL(5,4)  DEFAULT NULL COMMENT 'RAG匹配置信度',
+    `failure_reason`   VARCHAR(255)  DEFAULT NULL COMMENT '失败原因: no_match/api_error/low_confidence/timeout',
+    `resolved`         TINYINT(1)    DEFAULT 0 COMMENT '是否已处理',
+    `resolved_action`  VARCHAR(255)  DEFAULT NULL COMMENT '处理方式: new_api/fix_api/mark_invalid',
+    `created_at`       DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    INDEX `idx_resolved` (`resolved`, `created_at`),
+    INDEX `idx_api` (`matched_api`, `failure_reason`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='Bad Case追踪表';
+
+
+-- ================================================
+-- 查询缓存表 (可选, 也可纯用Redis)
+-- ================================================
+CREATE TABLE `query_cache` (
+    `cache_key`    VARCHAR(128)  NOT NULL COMMENT 'api_id + 参数hash',
+    `api_id`       VARCHAR(64)   NOT NULL,
+    `params_hash`  VARCHAR(64)   NOT NULL COMMENT '请求参数的hash值',
+    `response`     JSON          NOT NULL COMMENT '缓存的完整响应',
+    `hit_count`    INT           NOT NULL DEFAULT 0,
+    `expires_at`   DATETIME      NOT NULL,
+    `created_at`   DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`cache_key`),
+    INDEX `idx_expiry` (`expires_at`),
+    INDEX `idx_api_hash` (`api_id`, `params_hash`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='查询结果缓存表';
+
+4.2 Redis 数据结构
+
+text
+text
+┌──────────────────────────────────────────────────────────────────┐
+│  Key                              │ Type   │ TTL   │ 用途        │
+├───────────────────────────────────┼────────┼───────┼────────────┤
+│  slots:{conversation_id}          │ String │ 1h    │ 当前会话    │
+│                                   │ (JSON) │       │ 槽位快照    │
+├───────────────────────────────────┼────────┼───────┼────────────┤
+│  history:{conversation_id}        │ List   │ 1h    │ 最近消息    │
+│                                   │        │       │ (热缓存)    │
+├───────────────────────────────────┼────────┼───────┼────────────┤
+│  cache:api:{api_id}:{params_hash} │ String │ 5min  │ API查询     │
+│                                   │ (JSON) │       │ 结果缓存    │
+├───────────────────────────────────┼────────┼───────┼────────────┤
+│  lock:conv:{conversation_id}      │ String │ 30s   │ 会话级      │
+│                                   │        │       │ 并发锁      │
+└───────────────────────────────────┴────────┴───────┴────────────┘
+
+slots 数据示例:
+{
+  "time_range": {"start": "2026-01-01", "end": "2026-04-23", "display": "今年"},
+  "product": "智能手环Pro",
+  "metric": "sales_amount",
+  "top_n": 20,
+  "_updated_at": "2026-04-23T14:30:00",
+  "_turn_count": 3
+}
+
+4.3 Milvus Collection 设计
+
+text
+text
+Collection: api_docs
+
+┌────────────┬──────────────┬──────────────────────────────────┐
+│ 字段        │ 类型          │ 说明                              │
+├────────────┼──────────────┼──────────────────────────────────┤
+│ id         │ VARCHAR(64)  │ 主键, 等于 api_registry.id        │
+│ text       │ VARCHAR(4096)│ 向量化文本(API描述+示例问题+标签)   │
+│ embedding  │ FLOAT_VECTOR │ 向量, 维度取决于Embedding模型      │
+│ api_id     │ VARCHAR(64)  │ 冗余存储, 便于过滤                 │
+│ api_name   │ VARCHAR(128) │ 冗余存储, 便于调试                 │
+│ category   │ VARCHAR(64)  │ 冗余存储, 便于按分类过滤           │
+└────────────┴──────────────┴──────────────────────────────────┘
+
+索引: embedding 字段, COSINE 相似度, IVF_FLAT (nlist=128)
+
+向量化文本格式(决定检索质量):
+  "API名称: 产品销售查询
+   功能: 查询指定时间范围内各产品的销售金额、订单数、毛利
+   用户可能这样问: 各产品卖了多少钱; 产品销售排行; 哪个产品卖得最好
+   标签: 销售, 产品, 排行, 汇总"
+
+4.4 表关系总览
+
+text
+text
+┌──────────────┐       ┌──────────────┐
+│conversations │──1:N──│   messages   │
+│              │       │              │
+│ id (PK)      │       │ id (PK)      │
+│ user_id      │       │ conversation │──→ conversations.id
+│ title        │       │ role         │
+│ status       │       │ content      │
+└──────────────┘       │ structured   │
+                       │ metadata     │
+                       └──────────────┘
+
+┌──────────────┐       ┌──────────────┐       ┌──────────────┐
+│ api_registry │──1:N──│  bad_cases   │       │  query_cache │
+│              │       │              │       │              │
+│ id (PK)      │       │ id (PK)      │       │ cache_key(PK)│
+│ name         │       │ user_query   │       │ api_id       │──→ api_registry.id
+│ endpoint     │       │ matched_api  │──→ api_registry.id   │
+│ input_schema │       │ failure      │       │ response     │
+│ output_schema│       │ resolved     │       │ expires_at   │
+└──────────────┘       └──────────────┘       └──────────────┘
+       │
+       │ api_registry.id = Milvus api_docs.api_id
+       │ (通过同步脚本保持一致)
+       ▼
+┌──────────────┐
+│ Milvus       │
+│ api_docs     │
+│              │
+│ api_id       │
+│ text         │
+│ embedding    │
+└──────────────┘
+
+
+五、API 返回格式规范（核心契约）
+
+text
+text
+所有业务API必须按以下格式返回，这是大模型能否正确理解数据的关键:
+
+{
+  "status": "success",
+  "message": "查询成功",
+
+  "data": {
+    "records": [ ... ],                         ← 原始数据行
+    "fields": [                                 ← 字段元信息(模型看这里理解数据)
+      {"name": "product_name",  "label": "产品名称", "type": "string"},
+      {"name": "sales_amount",  "label": "销售金额", "type": "currency", "unit": "元"},
+      {"name": "gross_margin",  "label": "毛利率",   "type": "percent",  "note": "小数,0.35=35%"}
+    ],
+    "summary": {                                ← 聚合摘要(模型直接引用,不用自己算)
+      "total_records": 15,
+      "total_amount": 5832400.00,
+      "highlights": [
+        "智能手环Pro以125.86万元排名第一",
+        "前3名贡献总销售额52%"
+      ]
+    }
+  },
+
+  "visualization": {
+    "chart_type": "bar",                        ← 前端直接渲染
+    "chart_config": { ... },
+    "narrative": "2026年Q1智能手环Pro领跑销售"    ← 一句话叙述(模型可直接引用)
+  },
+
+  "llm_hint": "按销售额降序排列，毛利率为小数形式",  ← 防止模型误解数据
+  "followups": ["想看月度趋势吗?", "要对比去年吗?"]  ← 建议追问
+}

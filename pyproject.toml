@@ -1,0 +1,35 @@
+[project]
+name = "smart-data-assistant"
+version = "0.1.0"
+description = "Smart Data Assistant - AI-driven data query and analysis platform"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "sse-starlette>=3.0.0",
+    "langgraph>=1.1.0",
+    "langchain-openai>=1.2.0",
+    "langchain-core>=1.3.0",
+    "langsmith>=0.3.0",
+    "sqlalchemy[asyncio]>=2.0.0",
+    "aiomysql>=0.3.0",
+    "redis>=5.0.0",
+    "pymilvus>=2.5.0",
+    "httpx>=0.28.0",
+    "pydantic-settings>=2.0.0",
+    "cryptography>=47.0.0",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+    "cryptography>=42.0.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]

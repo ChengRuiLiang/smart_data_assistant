@@ -1,0 +1,20 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(.venv/Scripts/python -m pytest tests/ -v --tb=short)",
+      "Bash(uv run *)",
+      "Bash(uv sync *)",
+      "Bash(npm install *)",
+      "Bash(npx vue-tsc *)",
+      "Bash(npm run *)",
+      "Bash(uv pip *)",
+      "Bash(pip list *)",
+      "Bash(pip index *)",
+      "Bash(pip install *)",
+      "WebSearch",
+      "Bash(npx ctx7@latest *)",
+      "Bash(MSYS_NO_PATHCONV=1 npx ctx7@latest *)",
+      "Bash(xargs wc *)"
+    ]
+  }
+}
